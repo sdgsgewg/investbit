@@ -219,6 +219,7 @@ function getLatestLimitedDateRange(
   const limit = periodLimit && periodLimit > 0 ? periodLimit : 12;
 
   const latest = parseISO(latestDate);
+  const modifiedEndDate = format(latest, "yyyy-MM-dd");
 
   switch (timeFrame) {
     case TimeFrame.DAILY:
@@ -227,13 +228,13 @@ function getLatestLimitedDateRange(
           subDays(latest, Math.ceil((limit * 7) / 5) + 7),
           "yyyy-MM-dd",
         ),
-        endDate: latestDate,
+        endDate: modifiedEndDate,
       };
 
     case TimeFrame.WEEKLY:
       return {
         startDate: format(subWeeks(latest, limit), "yyyy-MM-dd"),
-        endDate: latestDate,
+        endDate: modifiedEndDate,
       };
 
     case TimeFrame.MONTHLY:
@@ -242,19 +243,19 @@ function getLatestLimitedDateRange(
           startOfMonth(subMonths(latest, limit - 1)),
           "yyyy-MM-dd",
         ),
-        endDate: latestDate,
+        endDate: modifiedEndDate,
       };
 
     case TimeFrame.YEARLY:
       return {
         startDate: `${latest.getFullYear() - limit + 1}-01-01`,
-        endDate: latestDate,
+        endDate: modifiedEndDate,
       };
 
     default:
       return {
-        startDate: latestDate,
-        endDate: latestDate,
+        startDate: modifiedEndDate,
+        endDate: modifiedEndDate,
       };
   }
 }

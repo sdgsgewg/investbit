@@ -1,7 +1,8 @@
--- Migration: Update get_performance_analytics_matrix RPC
+-- Migration: Optimize get_performance_analytics_matrix RPC
 -- Description:
 -- Calculates independent period returns using exact exchange trading dates.
--- Supports daily, weekly, monthly, and yearly timeframes.
+-- Optimized for high performance across daily, weekly, monthly, and yearly timeframes,
+-- eliminating quadratic scans and subquery bottlenecks for multi-year ranges.
 
 DROP FUNCTION IF EXISTS public.get_performance_analytics_matrix(
   date, date, uuid
@@ -22,172 +23,118 @@ LANGUAGE sql
 STABLE
 AS $$
 WITH
-calendar_bounds AS (
+-- 1. Hasilkan daftar periode secara instan dan efisien sesuai timeframe yang dipilih.
+-- Tidak melakukan scanning harian kuadratik untuk timeframe bulanan/tahunan.
+periods AS (
+  -- DAILY: Hari kerja aktif bursa
   SELECT
-    CASE
-      WHEN p_time_frame = 'yearly'
-        THEN (DATE_TRUNC('year', p_start_date) - INTERVAL '1 year')::date
-
-      WHEN p_time_frame IN ('weekly', 'monthly') THEN
-        (DATE_TRUNC('month', p_start_date) - INTERVAL '1 month')::date
-
-      ELSE p_start_date - INTERVAL '14 days'
-    END AS calendar_start,
-
-    CASE
-      WHEN p_time_frame = 'yearly'
-        THEN (DATE_TRUNC('year', p_end_date) + INTERVAL '1 year - 1 day')::date
-
-      WHEN p_time_frame IN ('weekly', 'monthly')
-        THEN (DATE_TRUNC('month', p_end_date) + INTERVAL '1 month - 1 day')::date
-        
-      ELSE p_end_date
-    END AS calendar_end
-),
-
-calendar AS (
-  SELECT d::date AS calendar_date
-  FROM calendar_bounds cb
-  CROSS JOIN LATERAL GENERATE_SERIES(
-    cb.calendar_start,
-    cb.calendar_end,
-    INTERVAL '1 day'
-  ) AS d
-),
-
-trading_days AS (
-  SELECT c.calendar_date
-  FROM calendar c
-  WHERE EXTRACT(ISODOW FROM c.calendar_date) BETWEEN 1 AND 5
+    TO_CHAR(d.dt, 'YYYY-MM-DD') AS period_key,
+    d.dt::date AS period_start,
+    d.dt::date AS period_end
+  FROM GENERATE_SERIES(p_start_date, p_end_date, INTERVAL '1 day') AS d(dt)
+  WHERE LOWER(p_time_frame) = 'daily'
+    AND EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
     AND NOT EXISTS (
       SELECT 1
       FROM public.exchange_holidays eh
-      WHERE eh.holiday_date = c.calendar_date
+      WHERE eh.holiday_date = d.dt::date
+    )
+
+  UNION ALL
+
+  -- WEEKLY: Minggu kerja per bulan menggunakan window function linear O(N) tanpa lateral self-join
+  SELECT
+    TO_CHAR(w.month_start, 'YYYY-MM')
+      || '-W'
+      || w.week_number::text
+      || '|'
+      || TO_CHAR(MIN(w.calendar_date), 'FMDD')
+      || '-'
+      || TO_CHAR(MAX(w.calendar_date), 'FMDD Mon') AS period_key,
+    MIN(w.calendar_date) AS period_start,
+    MAX(w.calendar_date) AS period_end
+  FROM (
+    SELECT
+      d.dt::date AS calendar_date,
+      DATE_TRUNC('month', d.dt)::date AS month_start,
+      (
+        1 + SUM(
+          CASE
+            WHEN EXTRACT(ISODOW FROM d.dt) = 1
+             AND EXTRACT(DAY FROM d.dt) > 1
+            THEN 1
+            ELSE 0
+          END
+        ) OVER (
+          PARTITION BY DATE_TRUNC('month', d.dt)
+          ORDER BY d.dt
+        )
+      )::integer AS week_number
+    FROM GENERATE_SERIES(
+      DATE_TRUNC('month', p_start_date)::date,
+      (DATE_TRUNC('month', p_end_date) + INTERVAL '1 month - 1 day')::date,
+      INTERVAL '1 day'
+    ) AS d(dt)
+    WHERE LOWER(p_time_frame) = 'weekly'
+      AND EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
+  ) w
+  WHERE LOWER(p_time_frame) = 'weekly'
+  GROUP BY w.month_start, w.week_number
+  HAVING MIN(w.calendar_date) <= p_end_date
+     AND MAX(w.calendar_date) >= p_start_date
+
+  UNION ALL
+
+  -- MONTHLY: Bulan-bulan antara p_start_date dan p_end_date
+  SELECT
+    TO_CHAR(m.dt, 'YYYY-MM') AS period_key,
+    m.dt::date AS period_start,
+    (m.dt + INTERVAL '1 month - 1 day')::date AS period_end
+  FROM GENERATE_SERIES(
+    DATE_TRUNC('month', p_start_date)::date,
+    DATE_TRUNC('month', p_end_date)::date,
+    INTERVAL '1 month'
+  ) AS m(dt)
+  WHERE LOWER(p_time_frame) = 'monthly'
+
+  UNION ALL
+
+  -- YEARLY: Tahun-tahun antara p_start_date dan p_end_date
+  SELECT
+    TO_CHAR(y.dt, 'YYYY') AS period_key,
+    y.dt::date AS period_start,
+    (y.dt + INTERVAL '1 year - 1 day')::date AS period_end
+  FROM GENERATE_SERIES(
+    DATE_TRUNC('year', p_start_date)::date,
+    DATE_TRUNC('year', p_end_date)::date,
+    INTERVAL '1 year'
+  ) AS y(dt)
+  WHERE LOWER(p_time_frame) = 'yearly'
+),
+
+-- 2. Batas kalender hari bursa: hanya butuh mundur maksimal 20 hari dari periode pertama
+-- untuk mendapatkan baseline hari bursa aktif terakhir sebelum periode awal.
+calendar_bounds AS (
+  SELECT
+    (COALESCE(MIN(period_start), p_start_date) - INTERVAL '20 days')::date AS cal_start,
+    p_end_date AS cal_end
+  FROM periods
+),
+
+-- 3. Daftar hari bursa aktif yang relevan
+trading_days AS (
+  SELECT d.dt::date AS calendar_date
+  FROM calendar_bounds cb
+  CROSS JOIN LATERAL GENERATE_SERIES(cb.cal_start, cb.cal_end, INTERVAL '1 day') AS d(dt)
+  WHERE EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.exchange_holidays eh
+      WHERE eh.holiday_date = d.dt::date
     )
 ),
 
--- Meniru getMonthWeeks() dari TypeScript.
--- Minggu pertama dimulai pada weekday pertama bulan tersebut.
--- Minggu berikutnya dimulai pada hari Senin berikutnya.
-weekly_calendar AS (
-  SELECT
-    c.calendar_date,
-    DATE_TRUNC('month', c.calendar_date)::date AS month_start,
-    (
-      1 + COUNT(*) FILTER (
-        WHERE EXTRACT(ISODOW FROM weekday_dates.calendar_date) = 1
-          AND weekday_dates.calendar_date > first_weekday.first_date
-          AND weekday_dates.calendar_date <= c.calendar_date
-      )
-    )::integer AS week_number
-  FROM calendar c
-
-  CROSS JOIN LATERAL (
-    SELECT MIN(c2.calendar_date) AS first_date
-    FROM calendar c2
-    WHERE DATE_TRUNC('month', c2.calendar_date)
-        = DATE_TRUNC('month', c.calendar_date)
-      AND EXTRACT(ISODOW FROM c2.calendar_date) BETWEEN 1 AND 5
-  ) first_weekday
-
-  CROSS JOIN LATERAL (
-    SELECT c2.calendar_date
-    FROM calendar c2
-    WHERE DATE_TRUNC('month', c2.calendar_date)
-        = DATE_TRUNC('month', c.calendar_date)
-      AND c2.calendar_date <= c.calendar_date
-      AND EXTRACT(ISODOW FROM c2.calendar_date) BETWEEN 1 AND 5
-  ) weekday_dates
-
-  WHERE EXTRACT(ISODOW FROM c.calendar_date) BETWEEN 1 AND 5
-  GROUP BY c.calendar_date, first_weekday.first_date
-),
-
-period_calendar AS (
-  SELECT
-    c.calendar_date,
-
-    CASE
-      WHEN p_time_frame = 'daily' THEN
-        TO_CHAR(c.calendar_date, 'YYYY-MM-DD')
-
-      -- WHEN p_time_frame = 'weekly' THEN
-      --   TO_CHAR(w.month_start, 'YYYY-MM')
-      --     || '-W'
-      --     || w.week_number::text
-
-      WHEN p_time_frame = 'weekly' THEN
-        TO_CHAR(w.month_start, 'YYYY-MM')
-          || '-W'
-          || w.week_number::text
-          || '|'
-          || TO_CHAR(
-            (
-              SELECT MIN(w2.calendar_date)
-              FROM weekly_calendar w2
-              WHERE w2.month_start = w.month_start
-                AND w2.week_number = w.week_number
-            ),
-            'FMDD'
-          )
-          || '-'
-          || TO_CHAR(
-            (
-              SELECT MAX(w2.calendar_date)
-              FROM weekly_calendar w2
-              WHERE w2.month_start = w.month_start
-                AND w2.week_number = w.week_number
-            ),
-            'FMDD Mon'
-          )
-
-      WHEN p_time_frame = 'monthly' THEN
-        TO_CHAR(c.calendar_date, 'YYYY-MM')
-
-      WHEN p_time_frame = 'yearly' THEN
-        TO_CHAR(c.calendar_date, 'YYYY')
-    END AS period_key,
-
-    CASE
-      WHEN p_time_frame = 'daily' THEN c.calendar_date
-      WHEN p_time_frame = 'weekly' THEN
-        MIN(c.calendar_date) FILTER (
-          WHERE EXTRACT(ISODOW FROM c.calendar_date) BETWEEN 1 AND 5
-        ) OVER (PARTITION BY w.month_start, w.week_number)
-      WHEN p_time_frame = 'monthly' THEN
-        DATE_TRUNC('month', c.calendar_date)::date
-      WHEN p_time_frame = 'yearly' THEN
-        DATE_TRUNC('year', c.calendar_date)::date
-    END AS period_start,
-
-    CASE
-      WHEN p_time_frame = 'daily' THEN c.calendar_date
-      WHEN p_time_frame = 'weekly' THEN
-        MAX(c.calendar_date) FILTER (
-          WHERE EXTRACT(ISODOW FROM c.calendar_date) BETWEEN 1 AND 5
-        ) OVER (PARTITION BY w.month_start, w.week_number)
-      WHEN p_time_frame = 'monthly' THEN
-        (DATE_TRUNC('month', c.calendar_date) + INTERVAL '1 month - 1 day')::date
-      WHEN p_time_frame = 'yearly' THEN
-        (DATE_TRUNC('year', c.calendar_date) + INTERVAL '1 year - 1 day')::date
-    END AS period_end
-
-  FROM calendar c
-  LEFT JOIN weekly_calendar w
-    ON w.calendar_date = c.calendar_date
-),
-
-periods AS (
-  SELECT DISTINCT
-    period_key,
-    period_start,
-    period_end
-  FROM period_calendar
-  WHERE period_key IS NOT NULL
-    AND period_start <= p_end_date
-    AND period_end >= p_start_date
-),
-
+-- 4. Tentukan tanggal akhir bursa (end_date) dan baseline bursa (baseline_date) untuk setiap periode
 period_dates AS (
   SELECT
     p.period_key,
@@ -210,6 +157,7 @@ period_dates AS (
   FROM periods p
 ),
 
+-- 5. Filter hanya periode yang data record-nya sudah tersedia pada end_date
 available_periods AS (
   SELECT pd.*
   FROM period_dates pd
@@ -221,6 +169,7 @@ available_periods AS (
     )
 ),
 
+-- 6. Target reksa dana yang dianalisis
 target_items AS (
   SELECT
     i.id AS item_id,
@@ -234,6 +183,7 @@ target_items AS (
      OR c.id = p_category_id
 ),
 
+-- 7. Gabungkan item dengan periode dan ambil NAV baseline serta NAV akhir
 matrix AS (
   SELECT
     ti.item_id,
@@ -262,6 +212,7 @@ matrix AS (
    AND end_record.nav_1d > 0
 )
 
+-- 8. Hasil akhir dalam format JSONB
 SELECT COALESCE(
   JSONB_AGG(
     JSONB_BUILD_OBJECT(
@@ -285,4 +236,4 @@ $$;
 COMMENT ON FUNCTION public.get_performance_analytics_matrix(
   date, date, uuid, text
 ) IS
-  'Calculates independent mutual fund returns using exact exchange trading dates for daily, custom weekly, monthly, and yearly periods.';
+  'Calculates independent mutual fund returns using exact exchange trading dates for daily, custom weekly, monthly, and yearly periods (optimized).';
