@@ -142,6 +142,7 @@ export async function getPerformanceLeaderboardRepo(params: {
 // --- Performance Detailed Analytics Related Functions ---
 
 /**
+ * Return the start and end date for the analytics query when the period filter is explicitly provided.
  *
  * @param startPeriod
  * @param endPeriod
@@ -202,6 +203,7 @@ function getExplicitDateRange(
 }
 
 /**
+ * Return the start and end date for the analytics query starting from the latest record date until the limit is reached.
  *
  * @param latestDate
  * @param timeFrame
@@ -261,6 +263,7 @@ function getLatestLimitedDateRange(
 }
 
 /**
+ * Return the start and end date for the analytics query based on the latest record date and the provided parameters.
  *
  * @param latestDate
  * @param params
@@ -339,6 +342,7 @@ export async function getPerformanceAnalyticsRecordsRepo(
       p_end_date: endDate,
       p_category_id: categoryId ?? null,
       p_time_frame: params.timeFrame ?? TimeFrame.WEEKLY,
+      p_period_limit: params.periodLimit ?? 10,
     },
   );
 

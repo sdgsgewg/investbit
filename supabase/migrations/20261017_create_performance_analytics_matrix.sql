@@ -5,18 +5,15 @@
 -- eliminating quadratic scans and subquery bottlenecks for multi-year ranges.
 
 DROP FUNCTION IF EXISTS public.get_performance_analytics_matrix(
-  date, date, uuid
-);
-
-DROP FUNCTION IF EXISTS public.get_performance_analytics_matrix(
-  date, date, uuid, text
+  date, date, uuid, text, integer
 );
 
 CREATE OR REPLACE FUNCTION public.get_performance_analytics_matrix(
   p_start_date date,
   p_end_date date,
   p_category_id uuid DEFAULT NULL,
-  p_time_frame text DEFAULT 'weekly'
+  p_time_frame text DEFAULT 'weekly',
+  p_period_limit integer DEFAULT 10
 )
 RETURNS jsonb
 LANGUAGE sql
@@ -27,61 +24,69 @@ WITH
 -- Tidak melakukan scanning harian kuadratik untuk timeframe bulanan/tahunan.
 periods AS (
   -- DAILY: Hari kerja aktif bursa
-  SELECT
-    TO_CHAR(d.dt, 'YYYY-MM-DD') AS period_key,
-    d.dt::date AS period_start,
-    d.dt::date AS period_end
-  FROM GENERATE_SERIES(p_start_date, p_end_date, INTERVAL '1 day') AS d(dt)
-  WHERE LOWER(p_time_frame) = 'daily'
-    AND EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
-    AND NOT EXISTS (
-      SELECT 1
-      FROM public.exchange_holidays eh
-      WHERE eh.holiday_date = d.dt::date
-    )
+  SELECT * FROM (
+    SELECT
+      TO_CHAR(d.dt, 'YYYY-MM-DD') AS period_key,
+      d.dt::date AS period_start,
+      d.dt::date AS period_end
+    FROM GENERATE_SERIES(p_start_date, p_end_date, INTERVAL '1 day') AS d(dt)
+    WHERE LOWER(p_time_frame) = 'daily'
+      AND EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.exchange_holidays eh
+        WHERE eh.holiday_date = d.dt::date
+      )
+    ORDER BY period_key DESC
+    LIMIT p_period_limit
+  ) daily_periods
 
   UNION ALL
 
   -- WEEKLY: Minggu kerja per bulan menggunakan window function linear O(N) tanpa lateral self-join
-  SELECT
-    TO_CHAR(w.month_start, 'YYYY-MM')
-      || '-W'
-      || w.week_number::text
-      || '|'
-      || TO_CHAR(MIN(w.calendar_date), 'FMDD')
-      || '-'
-      || TO_CHAR(MAX(w.calendar_date), 'FMDD Mon') AS period_key,
-    MIN(w.calendar_date) AS period_start,
-    MAX(w.calendar_date) AS period_end
-  FROM (
+  SELECT * FROM (
     SELECT
-      d.dt::date AS calendar_date,
-      DATE_TRUNC('month', d.dt)::date AS month_start,
-      (
-        1 + SUM(
-          CASE
-            WHEN EXTRACT(ISODOW FROM d.dt) = 1
-             AND EXTRACT(DAY FROM d.dt) > 1
-            THEN 1
-            ELSE 0
-          END
-        ) OVER (
-          PARTITION BY DATE_TRUNC('month', d.dt)
-          ORDER BY d.dt
-        )
-      )::integer AS week_number
-    FROM GENERATE_SERIES(
-      DATE_TRUNC('month', p_start_date)::date,
-      (DATE_TRUNC('month', p_end_date) + INTERVAL '1 month - 1 day')::date,
-      INTERVAL '1 day'
-    ) AS d(dt)
+      TO_CHAR(w.month_start, 'YYYY-MM')
+        || '-W'
+        || w.week_number::text
+        || '|'
+        || TO_CHAR(MIN(w.calendar_date), 'FMDD')
+        || '-'
+        || TO_CHAR(MAX(w.calendar_date), 'FMDD Mon') AS period_key,
+      MIN(w.calendar_date) AS period_start,
+      MAX(w.calendar_date) AS period_end
+    FROM (
+      SELECT
+        d.dt::date AS calendar_date,
+        DATE_TRUNC('month', d.dt)::date AS month_start,
+        (
+          1 + SUM(
+            CASE
+              WHEN EXTRACT(ISODOW FROM d.dt) = 1
+              AND EXTRACT(DAY FROM d.dt) > 1
+              THEN 1
+              ELSE 0
+            END
+          ) OVER (
+            PARTITION BY DATE_TRUNC('month', d.dt)
+            ORDER BY d.dt
+          )
+        )::integer AS week_number
+      FROM GENERATE_SERIES(
+        DATE_TRUNC('month', p_start_date)::date,
+        (DATE_TRUNC('month', p_end_date) + INTERVAL '1 month - 1 day')::date,
+        INTERVAL '1 day'
+      ) AS d(dt)
+      WHERE LOWER(p_time_frame) = 'weekly'
+        AND EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
+    ) w
     WHERE LOWER(p_time_frame) = 'weekly'
-      AND EXTRACT(ISODOW FROM d.dt) BETWEEN 1 AND 5
-  ) w
-  WHERE LOWER(p_time_frame) = 'weekly'
-  GROUP BY w.month_start, w.week_number
-  HAVING MIN(w.calendar_date) <= p_end_date
-     AND MAX(w.calendar_date) >= p_start_date
+    GROUP BY w.month_start, w.week_number
+    HAVING MIN(w.calendar_date) <= p_end_date
+      AND MAX(w.calendar_date) >= p_start_date
+    ORDER BY period_start DESC
+    LIMIT p_period_limit
+  ) weekly_periods
 
   UNION ALL
 
@@ -234,6 +239,6 @@ FROM matrix;
 $$;
 
 COMMENT ON FUNCTION public.get_performance_analytics_matrix(
-  date, date, uuid, text
+  date, date, uuid, text, integer
 ) IS
   'Calculates independent mutual fund returns using exact exchange trading dates for daily, custom weekly, monthly, and yearly periods (optimized).';

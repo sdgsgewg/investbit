@@ -76,8 +76,10 @@ const SelectField = ({
                 {tCommonStates("loading")}
               </span>
             </div>
-          ) : (
+          ) : value ? (
             <SelectValue placeholder={placeholder} />
+          ) : (
+            <p>{placeholder}</p>
           )}
         </SelectTrigger>
 

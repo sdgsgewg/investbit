@@ -127,7 +127,7 @@ export function aggregatePerformanceAnalyticsRecords(
   const hasMoreOlder =
     !isRangeMode &&
     availablePeriods.length > 0 &&
-    timePeriods.length < availablePeriods.length;
+    timePeriods.length <= availablePeriods.length;
 
   const categoryStats: CategoryStats = {};
 

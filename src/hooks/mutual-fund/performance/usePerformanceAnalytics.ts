@@ -52,6 +52,10 @@ export const usePerformanceAnalytics = ({
     appliedStartPeriod: "",
     appliedEndPeriod: "",
   });
+  const [rangePeriodOptions, setRangePeriodOptions] = useState<{
+    filterKey: string;
+    periods: string[];
+  }>({ filterKey, periods: [] });
 
   // Derive the reset values during render when filters change. This avoids an
   // effect that first renders stale selections and then synchronously resets them.
@@ -66,7 +70,7 @@ export const usePerformanceAnalytics = ({
           appliedStartPeriod: "",
           appliedEndPeriod: "",
         };
-        
+
   const {
     periodLimit,
     draftStartPeriod,
@@ -133,6 +137,14 @@ export const usePerformanceAnalytics = ({
 
   const applyFilter = () => {
     if (!canApply) return;
+    // Preserve the period choices available before the range query narrows
+    // the API response to only the selected dates.
+    if (!isRangeMode) {
+      setRangePeriodOptions({
+        filterKey,
+        periods: data?.availablePeriods ?? [],
+      });
+    }
     updateSelection((current) => ({
       ...current,
       appliedStartPeriod: current.draftStartPeriod,
@@ -154,7 +166,11 @@ export const usePerformanceAnalytics = ({
   return {
     data: data?.data ?? [],
     timePeriods: data?.timePeriods ?? [],
-    availablePeriods: data?.availablePeriods ?? [],
+    availablePeriods:
+      rangePeriodOptions.periods.length > 0 &&
+      rangePeriodOptions.filterKey === filterKey
+        ? rangePeriodOptions.periods
+        : (data?.availablePeriods ?? []),
     categoryStats: data?.categoryStats ?? {},
     loading: isLoading,
     fetching: isFetching,
